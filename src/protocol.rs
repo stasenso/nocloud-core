@@ -47,8 +47,11 @@ pub fn parse_header(
     let (input, version) = be_u8(input)?;
     //3. Парсим и валидируем Header 
     let (input, command) = be_u8(input)?;
+    //4. Парсим и валидируем flags
     let (input, flags) = be_u16(input)?;
+    //5. Парсим Request без валидации
     let (input, request_id) = be_u32(input)?;
+    //6. Парсим и валидируем величину заголовка
     let (input, body_size) = be_u64(input)?;
 
     let local_header = Header{
