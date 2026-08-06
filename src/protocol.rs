@@ -90,18 +90,25 @@ impl Header {
     /// 
     // Валидация Header
     pub fn validate(&self) -> Result<(), HeaderValidationError> {
-    if self.version != 1 {
-        return Err(
-            HeaderValidationError::UnsupportedVersion(self.version)
+        //Валидация version
+        if self.version != 1 {
+            return Err(
+                HeaderValidationError::UnsupportedVersion(self.version)
         );
-    }
+        }
 
-    if self.command != 1 {
-        return Err(
-            HeaderValidationError::UnsupportedCommand(self.command)
+        // Валидация command
+        if self.command != 1 {
+            return Err(
+                HeaderValidationError::UnsupportedCommand(self.command)
         );
-    }
+        }
 
+        // Валидация flags
+        if !(0..7).contains(&self.flags){
+            return Err(HeaderValidationError::UnsupportedCommand(self.flags));
+        };
+        
     Ok(())
 }
 }

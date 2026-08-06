@@ -30,7 +30,6 @@ async fn main() -> io::Result<()> {
             client_addr,
             stream,
         );
-
         tokio::spawn(async move {
             if let Err(error) = connection.run().await {
                 eprintln!(
