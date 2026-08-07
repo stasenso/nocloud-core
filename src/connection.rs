@@ -13,6 +13,7 @@ use crate::protocol::{
     Header,
     HEADER_SIZE,
     MAX_BODY_SIZE,
+    Command,
 };
 
 struct IncomingMessage {
@@ -100,10 +101,37 @@ impl Connection {
                 )
             })?;
         
+        //Заголовок скачен и валиден. Получаем команду из заголовка
+        match header.command() {
+            Command::Upload => {
+                println!("Команда UPLOAD");
+            }
+        
+            Command::Download => {
+                println!("Команда DOWNLOAD");
+            }
+        
+            Command::Delete => {
+                println!("Команда DELETE");
+            }
+        
+            Command::Stat => {
+                println!("Команда STAT");
+            }
+            
+            Command::FileData => {
+                println!("Команда FILEDATA");
+            }
+        
+            Command::Response => {
+                println!("Команда RESPONSE");
+            }
+        }
+        
         Ok(Some(header))
     }
 
-    async fn read_body(
+    async fn read_body( //todo: анахронизм, убрать после реализации storage
         &mut self,
         body_size: u64,
     ) -> io::Result<Vec<u8>> {
@@ -146,7 +174,7 @@ impl Connection {
         );
 
         let response = format!(
-            "Соединение {}: запрос {} принят, cmd={}\n",
+            "Соединение {}: запрос {} принят, cmd={:?}\n",
             self.id,
             message.header.request_id(),
             message.header.command(),
