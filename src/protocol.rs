@@ -4,7 +4,10 @@ pub const MAX_BODY_SIZE: u64 = 1024 * 1024;
 
 use nom::{
     bytes::complete::tag,
-    combinator::verify,
+    // verify — комбинатор nom: проверяет результат парсера по условию.
+    // Пока не использую, т.к. собственная валидация через thiserror
+    // позволяет возвращать более конкретные ошибки.
+    // use nom::combinator::verify;
     number::complete::{
         be_u8,
         be_u16,
