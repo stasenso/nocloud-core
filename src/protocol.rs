@@ -18,7 +18,10 @@ use nom::{
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum HeaderValidationError {
+pub enum HeaderError {
+    #[error("Некорректный формат заголовка")]
+    InvalidFormat,
+        
     #[error("Неподдерживаемая версия протокола: {0}")]
     UnsupportedVersion(u8),
 
@@ -38,7 +41,25 @@ pub struct Header {
     body_size: u64,
 }
 
-pub fn parse_header(
+pub fn decode_header(
+    input: &[u8; HEADER_SIZE],
+) -> Result<Header, HeaderError> {
+    // Парсим заголовок:
+    let (remaining, header) = parse_header(input)
+            .map_err(|_| HeaderError::InvalidFormat)?;
+
+    // Выходим с ошибкой, если заголовок был недочитан парсером:
+    if !remaining.is_empty() {
+        return Err(HeaderError::InvalidFormat);
+    }
+
+    //Валидация заголовка
+    header.validate()?;
+
+    Ok(header)
+}
+    
+fn parse_header(
     input: &[u8],
     ) -> IResult<&[u8],Header> {
     //1. Парсим магические байты "NCLD"
@@ -95,24 +116,24 @@ impl Header {
     ///Валидаторы для данных из заголовка:
     /// 
     // Валидация Header
-    pub fn validate(&self) -> Result<(), HeaderValidationError> {
+    pub fn validate(&self) -> Result<(), HeaderError> {
         //Валидация version
         if self.version != 1 {
             return Err(
-                HeaderValidationError::UnsupportedVersion(self.version)
+                HeaderError::UnsupportedVersion(self.version)
         );
         }
 
         // Валидация command
         if self.command != 1 {
             return Err(
-                HeaderValidationError::UnsupportedCommand(self.command)
+                HeaderError::UnsupportedCommand(self.command)
         );
         }
 
         // Валидация flags
         if !(0..=7).contains(&self.flags){
-            return Err(HeaderValidationError::UnsupportedFlagSet (self.flags));
+            return Err(HeaderError::UnsupportedFlagSet (self.flags));
         };
         
     Ok(())
