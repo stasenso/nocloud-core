@@ -8,17 +8,12 @@ use tokio::{
     net::TcpStream,
 };
 
-use crate::protocol::{
-    decode_header,
-    Header,
-    HEADER_SIZE,
-    MAX_BODY_SIZE,
-    Command,
-};
+use crate::{protocol::{
+    Command, HEADER_SIZE, Header, MAX_BODY_SIZE, decode_header,
+}, upload};
 
 struct IncomingMessage {
     header: Header,
-    body: Vec<u8>,
 }
 
 pub struct Connection {
@@ -51,7 +46,7 @@ impl Connection {
 
         while let Some(message) = self.read_message().await? {
             self.message_count += 1;
-            self.handle_message(message).await?;
+            self.print_message(message).await?;
         }
 
         println!(
@@ -69,13 +64,45 @@ impl Connection {
         let Some(header) = self.read_header().await? else {
             return Ok(None);
         };
+        //Заголовок скачен и валиден. Получаем команду из заголовка
+        match header.command() {
+            Command::Upload => {
+                println!("Команда UPLOAD");
+                let upl_result=
+                    upload::handle(&mut self.stream, header).await.map_err(|error| {
+                       io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Ошибка UPLOAD:{error:}")
+                       ) 
+                    }
+                );
+            }
+        
+            Command::Download => {
+                println!("Команда DOWNLOAD");
+            }
+        
+            Command::Delete => {
+                println!("Команда DELETE");
+            }
+        
+            Command::Stat => {
+                println!("Команда STAT");
+            }
+            
+            Command::FileData => {
+                println!("Команда FILEDATA");
+            }
+        
+            Command::Response => {
+                println!("Команда RESPONSE");
+            }
+        }
+        
 
-        let body = self.read_body(header.body_size()).await?;
+        //let body = self.read_body(header.body_size()).await?;
 
-        Ok(Some(IncomingMessage {
-            header,
-            body,
-        }))
+        Ok(None)
     }
 
     async fn read_header(&mut self) -> io::Result<Option<Header>> {
@@ -100,59 +127,10 @@ impl Connection {
                     format!("Ошибка разбора заголовка: {error:?}"),
                 )
             })?;
-        
-        //Заголовок скачен и валиден. Получаем команду из заголовка
-        match header.command() {
-            Command::Upload => {
-                println!("Команда UPLOAD");
-            }
-        
-            Command::Download => {
-                println!("Команда DOWNLOAD");
-            }
-        
-            Command::Delete => {
-                println!("Команда DELETE");
-            }
-        
-            Command::Stat => {
-                println!("Команда STAT");
-            }
-            
-            Command::FileData => {
-                println!("Команда FILEDATA");
-            }
-        
-            Command::Response => {
-                println!("Команда RESPONSE");
-            }
-        }
-        
         Ok(Some(header))
     }
 
-    async fn read_body( //todo: анахронизм, убрать после реализации storage
-        &mut self,
-        body_size: u64,
-    ) -> io::Result<Vec<u8>> {
-        if body_size > MAX_BODY_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Размер тела {body_size} превышает лимит \
-                     {MAX_BODY_SIZE}"
-                ),
-            ));
-        }
-
-        let mut body = vec![0_u8; body_size as usize];
-
-        self.stream.read_exact(&mut body).await?;
-
-        Ok(body)
-    }
-
-    async fn handle_message(
+    async fn print_message(
         &mut self,
         message: IncomingMessage,
     ) -> io::Result<()> {
@@ -162,26 +140,6 @@ impl Connection {
             self.message_count,
             message.header
         );
-
-        // Это знание конкретной команды.
-        // Позже этот код можно вынести в отдельный handler.rs.
-        let body_text = String::from_utf8_lossy(&message.body);
-
-        println!(
-            "Соединение {}: тело: {:?}",
-            self.id,
-            body_text
-        );
-
-        let response = format!(
-            "Соединение {}: запрос {} принят, cmd={:?}\n",
-            self.id,
-            message.header.request_id(),
-            message.header.command(),
-        );
-
-        self.stream.write_all(response.as_bytes()).await?;
-
         Ok(())
     }
 }

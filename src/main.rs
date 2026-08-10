@@ -1,5 +1,6 @@
 mod connection; //модуль отвечающий за соединения
 mod protocol; //модуль отвечающий за протокол ...
+mod upload; //Модуль отвечающий за загрузку файла
 
 use tokio::net::{TcpListener};
 use tokio::io;
