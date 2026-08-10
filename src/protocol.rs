@@ -1,6 +1,5 @@
 // Парсим заголовок на базе Nom
 pub const HEADER_SIZE: usize = 20;
-pub const MAX_BODY_SIZE: u64 = 1024 * 1024;
 
 use nom::{
     bytes::complete::tag,

@@ -9,7 +9,7 @@ use tokio::{
 };
 
 use crate::{protocol::{
-    Command, HEADER_SIZE, Header, MAX_BODY_SIZE, decode_header,
+    Command, HEADER_SIZE, Header, decode_header,
 }, upload};
 
 struct IncomingMessage {
@@ -75,7 +75,7 @@ impl Connection {
                             format!("Ошибка UPLOAD:{error:}")
                        ) 
                     }
-                );
+                )?;
             }
         
             Command::Download => {
@@ -116,8 +116,8 @@ impl Connection {
             return Ok(None);
         }
         
-        // Читаем остальную часть буфера от 1 до конца 
-        self.stream.read_exact(&mut buffer[1..]).await?;  
+        // Читаем остальную часть буфера от 1 до конца общего заголовка
+        self.stream.read_exact(&mut buffer[1..=HEADER_SIZE]).await?;  
 
         //Парсим скачанный заголовок через nocloud_core::protocol parse_header
         let header =
