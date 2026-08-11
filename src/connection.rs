@@ -117,7 +117,7 @@ impl Connection {
         }
         
         // Читаем остальную часть буфера от 1 до конца общего заголовка
-        self.stream.read_exact(&mut buffer[1..=HEADER_SIZE]).await?;  
+        self.stream.read_exact(&mut buffer[1..HEADER_SIZE]).await?;  
 
         //Парсим скачанный заголовок через nocloud_core::protocol parse_header
         let header =
