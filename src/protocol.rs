@@ -23,7 +23,7 @@ use thiserror::Error;
 pub enum HeaderError {
     #[error("Некорректный формат заголовка")]
     InvalidFormat,
-        
+
     #[error("Неподдерживаемая версия протокола: {0}")]
     UnsupportedVersion(u8),
 
@@ -41,6 +41,39 @@ pub struct Header {
     flags: u16,
     request_id: u32,
     body_size: u64,
+}
+
+/// Описание загружаемого файла без его содержимого.
+/// Данные файла будут передаваться из сети в хранилище порциями,
+/// поэтому размер этой структуры не зависит от размера файла.
+#[derive(Debug)]
+pub struct UploadMetadata {
+    /// Размер только содержимого файла в байтах, без префикса и имени.
+    file_size: u64,
+    /// Имя из сообщения клиента; само наличие String не делает путь безопасным.
+    file_name: String,
+}
+
+impl UploadMetadata {
+    /// Собирает метаданные из уже разобранных значений.
+    /// Проверок размера и безопасности имени здесь пока нет:
+    /// их предстоит добавить на следующих шагах реализации UPLOAD.
+    pub(crate) fn new(file_size: u64, file_name: String) -> Self {
+        Self {
+            file_size,
+            file_name,
+        }
+    }
+
+    /// Размер содержимого, а не всего тела сообщения UPLOAD.
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    /// Даёт доступ к имени без копирования строки и без возможности изменить её.
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +130,7 @@ pub fn decode_header(
 
     Ok(header)
 }
-    
+
 fn parse_header(
     input: &[u8],
     ) -> IResult<&[u8],Header> {
@@ -105,7 +138,7 @@ fn parse_header(
     let (input, _) = tag(&b"NCLD"[..]).parse(input)?;
     //2. Парсим и валидируем версию
     let (input, version) = be_u8(input)?;
-    //3. Парсим и валидируем Header 
+    //3. Парсим и валидируем Header
     let (input, command) = be_u8(input)?;
     //4. Парсим и валидируем flags
     let (input, flags) = be_u16(input)?;
@@ -154,7 +187,7 @@ impl Header {
     }
 
     ///Валидаторы для данных из заголовка:
-    /// 
+    ///
     // Валидация Header
     pub fn validate(&self) -> Result<(), HeaderError> {
         //Валидация version
@@ -171,7 +204,7 @@ impl Header {
         if !(0..=7).contains(&self.flags){
             return Err(HeaderError::UnsupportedFlagSet (self.flags));
         };
-        
+
     Ok(())
 }
 }
