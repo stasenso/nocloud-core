@@ -60,7 +60,10 @@ pub async fn handle(stream: &mut TcpStream, header: Header, storage: &Storage) -
     );
     println!("Каталог хранения UPLOAD: {}", storage.root().display());
     println!("Лексический путь UPLOAD: {path:?}");
-    // Путь проверен только лексически; безопасное открытие файла ещё не реализовано.
+    let (_temp_file, temp_path) = storage.create_upload_temp(&path, header.request_id()).await?;
+    println!("Создан временный файл UPLOAD: {temp_path:?}");
+    // Пока дескриптор закрывается при выходе, а пустой файл остаётся на диске.
+    // Это не завершённая загрузка: очистка и публикация относятся к будущим шагам.
     // Содержимое файла остаётся в потоке, ответ клиенту не отправляется.
     Ok(())
 }
@@ -69,6 +72,7 @@ pub async fn handle(stream: &mut TcpStream, header: Header, storage: &Storage) -
 mod tests {
     use super::*;
     use crate::protocol::decode_header;
+    use crate::storage::tests::TestDirectory;
     use tokio::{io::AsyncWriteExt, net::TcpListener, time::{Duration, timeout}};
 
     async fn receive_name(name_size: u16, bytes: &[u8]) -> io::Result<()> {
@@ -89,7 +93,19 @@ mod tests {
         let body_size = UPLOAD_PREFIX_SIZE as u64 + u64::from(name_size) + 1;
         header_bytes[12..].copy_from_slice(&body_size.to_be_bytes());
         let header = decode_header(&header_bytes).unwrap();
-        let result = handle(&mut server, header, &Storage::new("storage")).await;
+        let dir = TestDirectory::new();
+        let storage = Storage::new(dir.0.join("storage"));
+        let result = handle(&mut server, header, &storage).await;
+        if result.is_ok() {
+            let name = std::str::from_utf8(&bytes[..usize::from(name_size)]).unwrap();
+            let path = storage.resolve_upload_path(name).unwrap();
+            let mut temp_name = path.file_name().unwrap().to_os_string();
+            temp_name.push(".nocloud-part-0");
+            assert_eq!(tokio::fs::metadata(path.with_file_name(temp_name)).await.unwrap().len(), 0);
+            assert!(!path.exists());
+        } else {
+            assert!(!storage.root().exists());
+        }
         if let Err(error) = &result {
             if error.get_ref().and_then(|inner| inner.downcast_ref::<crate::storage::StoragePathError>()).is_none() {
                 return result;
@@ -204,9 +220,46 @@ mod tests {
                 } else {
                     // На этом этапе читаются только метаданные, не гигабайт содержимого.
                     client.write_all(b"a").await.unwrap();
-                    handle(&mut server, header, &Storage::new("storage")).await.unwrap();
+                    let dir = TestDirectory::new();
+                    let storage = Storage::new(dir.0.join("storage"));
+                    handle(&mut server, header, &storage).await.unwrap();
+                    assert_eq!(tokio::fs::metadata(storage.root().join("a.nocloud-part-0"))
+                        .await.unwrap().len(), 0);
+                    assert!(!storage.root().join("a").exists());
                 }
             }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_returns_creation_error_without_consuming_content() {
+        timeout(Duration::from_secs(5), async {
+            let dir = TestDirectory::new();
+            let storage = Storage::new(&dir.0);
+            let temp_path = dir.0.join("a.nocloud-part-17");
+            tokio::fs::write(&temp_path, b"keep").await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; UPLOAD_PREFIX_SIZE];
+            prefix[..8].copy_from_slice(&1_u64.to_be_bytes());
+            prefix[8..].copy_from_slice(&1_u16.to_be_bytes());
+            client.write_all(&prefix).await.unwrap();
+            client.write_all(b"a!").await.unwrap();
+            let mut header_bytes = [0_u8; crate::protocol::HEADER_SIZE];
+            header_bytes[..4].copy_from_slice(b"NCLD");
+            header_bytes[4] = 1;
+            header_bytes[5] = 1;
+            header_bytes[8..12].copy_from_slice(&17_u32.to_be_bytes());
+            header_bytes[12..].copy_from_slice(&12_u64.to_be_bytes());
+            let header = decode_header(&header_bytes).unwrap();
+            let error = handle(&mut server, header, &storage).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            let mut content = [0_u8; 1];
+            server.read_exact(&mut content).await.unwrap();
+            assert_eq!(&content, b"!");
+            assert_eq!(tokio::fs::read(temp_path).await.unwrap(), b"keep");
+            assert!(!dir.0.join("a").exists());
         }).await.unwrap();
     }
 

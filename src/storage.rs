@@ -1,4 +1,6 @@
-use std::path::{Component, Path, PathBuf};
+use std::{io, path::{Component, Path, PathBuf}};
+
+use tokio::fs::{self, File, OpenOptions};
 
 use thiserror::Error;
 
@@ -31,7 +33,7 @@ impl Storage {
     /// Проверяет имя лексически и собирает путь относительно выбранного корня.
     /// Не обращается к ФС и не защищает от symlink/reparse point и TOCTOU.
     /// Политика: существующее не перезаписывать. Атомарное обеспечение этой
-    /// политики при создании/публикации файла относится к будущему файловому IO.
+    /// политики при публикации итогового файла относится к будущим шагам.
     pub fn resolve_upload_path(&self, name: &str) -> Result<PathBuf, StoragePathError> {
         if name.is_empty() {
             return Err(StoragePathError::EmptyPath);
@@ -67,6 +69,26 @@ impl Storage {
         }
         Ok(path)
     }
+
+    /// Принимает только итоговый путь, полученный через resolve_upload_path().
+    /// Создаёт родительские каталоги и отдельный временный файл без перезаписи.
+    /// Каталоги должны быть доверенными: symlink/reparse point и TOCTOU
+    /// здесь не предотвращаются, лексическая проверка не изолирует реальную ФС.
+    pub async fn create_upload_temp(&self, path: &Path, request_id: u32) -> io::Result<(File, PathBuf)> {
+        let mut name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Нет имени для временного файла")
+        })?.to_os_string();
+        name.push(format!(".nocloud-part-{request_id}"));
+        let temp_path = path.with_file_name(name);
+        if let Some(parent) = temp_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).await?;
+        }
+        // request_id не уникален между соединениями. Конфликт возвращаем как
+        // ошибку ФС; существующий файл не открываем и не усекаем.
+        // Суффикс может превысить лимит имени/пути ФС — ошибку возвращаем без замены.
+        let file = OpenOptions::new().write(true).create_new(true).open(&temp_path).await?;
+        Ok((file, temp_path))
+    }
 }
 
 fn is_windows_device_name(part: &str) -> bool {
@@ -79,8 +101,94 @@ fn is_windows_device_name(part: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) struct TestDirectory(pub PathBuf);
+
+    impl TestDirectory {
+        pub(crate) fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let path = std::env::temp_dir().join(format!("nocloud-test-{}-{}",
+                    std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("Не удалось создать каталог теста: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).expect("Не удалось удалить каталог теста");
+        }
+    }
+
+    #[tokio::test]
+    async fn creates_empty_temp_and_parents_without_touching_final() {
+        let dir = TestDirectory::new();
+        let storage = Storage::new(dir.0.join("storage"));
+        let path = storage.resolve_upload_path("папка/файл.txt").unwrap();
+        let (file, temp_path) = storage.create_upload_temp(&path, 17).await.unwrap();
+        assert_eq!(temp_path, storage.root().join("папка/файл.txt.nocloud-part-17"));
+        assert_eq!(file.metadata().await.unwrap().len(), 0);
+        assert!(!path.exists());
+        drop(file);
+        fs::write(&path, b"final").await.unwrap();
+        let (file, _) = storage.create_upload_temp(&path, 18).await.unwrap();
+        drop(file);
+        assert_eq!(fs::read(&path).await.unwrap(), b"final");
+    }
+
+    #[tokio::test]
+    async fn temp_collision_preserves_existing_bytes() {
+        let dir = TestDirectory::new();
+        let storage = Storage::new(&dir.0);
+        let path = storage.resolve_upload_path("a.txt").unwrap();
+        let temp_path = dir.0.join("a.txt.nocloud-part-1");
+        fs::write(&temp_path, b"keep").await.unwrap();
+        let error = storage.create_upload_temp(&path, 1).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(temp_path).await.unwrap(), b"keep");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_temp_creation_has_one_winner() {
+        let dir = TestDirectory::new();
+        let storage = Storage::new(dir.0.join("storage"));
+        let path = storage.resolve_upload_path("nested/a").unwrap();
+        let (first, second) = tokio::join!(
+            storage.create_upload_temp(&path, 1),
+            storage.create_upload_temp(&path, 1),
+        );
+        let (file, error) = match (first, second) {
+            (Ok(file), Err(error)) | (Err(error), Ok(file)) => (file, error),
+            other => panic!("Ожидался один победитель: {other:?}"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        drop(file);
+    }
+
+    #[tokio::test]
+    async fn returns_parent_and_filename_io_errors() {
+        let dir = TestDirectory::new();
+        let blocked = dir.0.join("blocked");
+        fs::write(&blocked, b"keep").await.unwrap();
+        let storage = Storage::new(&blocked);
+        let path = storage.resolve_upload_path("nested/a").unwrap();
+        assert!(storage.create_upload_temp(&path, 1).await.is_err());
+        assert_eq!(fs::read(blocked).await.unwrap(), b"keep");
+
+        let storage = Storage::new(&dir.0);
+        // Допустимое протокольное имя не обязано помещаться в ограничения ФС.
+        let path = storage.resolve_upload_path(&"a".repeat(65535)).unwrap();
+        assert!(storage.create_upload_temp(&path, 1).await.is_err());
+    }
 
     #[test]
     fn resolves_portable_nested_paths() {
