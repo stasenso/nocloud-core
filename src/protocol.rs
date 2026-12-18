@@ -100,6 +100,24 @@ pub fn validate_upload_body_size(
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
+pub enum UploadFileSizeError {
+    #[error("Размер файла {file_size} байт превышает лимит {max_file_size} байт")]
+    FileTooLarge { file_size: u64, max_file_size: u64 },
+}
+
+/// Проверяет размер содержимого без префикса и имени; лимит задаёт сервер,
+/// а не бинарный формат протокола. Пустой файл и размер ровно на границе допустимы.
+pub fn validate_upload_file_size(
+    file_size: u64,
+    max_file_size: u64,
+) -> Result<(), UploadFileSizeError> {
+    if file_size > max_file_size {
+        return Err(UploadFileSizeError::FileTooLarge { file_size, max_file_size });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum UploadNameError {
     #[error("Имя файла не является корректным UTF-8")]
     InvalidUtf8,
@@ -277,7 +295,39 @@ mod tests {
         decode_upload_prefix, parse_upload_prefix, validate_relative_path_length,
         UploadMetadata, UploadNameError, decode_upload_name,
         UploadBodySizeError, validate_upload_body_size,
+        UploadFileSizeError, validate_upload_file_size,
     };
+
+    #[test]
+    fn upload_file_size_accepts_empty_file() {
+        assert_eq!(validate_upload_file_size(0, 1024), Ok(()));
+    }
+
+    #[test]
+    fn upload_file_size_accepts_below_limit() {
+        assert_eq!(validate_upload_file_size(1023, 1024), Ok(()));
+    }
+
+    #[test]
+    fn upload_file_size_accepts_limit() {
+        assert_eq!(validate_upload_file_size(1024, 1024), Ok(()));
+    }
+
+    #[test]
+    fn upload_file_size_rejects_above_limit() {
+        assert_eq!(
+            validate_upload_file_size(1025, 1024),
+            Err(UploadFileSizeError::FileTooLarge { file_size: 1025, max_file_size: 1024 }),
+        );
+    }
+
+    #[test]
+    fn upload_file_size_rejects_max_value() {
+        assert_eq!(
+            validate_upload_file_size(u64::MAX, 1024),
+            Err(UploadFileSizeError::FileTooLarge { file_size: u64::MAX, max_file_size: 1024 }),
+        );
+    }
 
     #[test]
     fn upload_body_size_accepts_empty_file() {
