@@ -50,6 +50,8 @@ pub async fn handle(stream: &mut TcpStream, header: Header, storage: &Storage) -
     stream.read_exact(&mut name_buffer).await?;
     let name = decode_upload_name(name_buffer)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let path = storage.resolve_upload_path(&name)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let metadata = UploadMetadata::new(prefix.file_size(), name);
     println!(
         "UPLOAD metadata: file_size={}, file_name={:?}",
@@ -57,7 +59,8 @@ pub async fn handle(stream: &mut TcpStream, header: Header, storage: &Storage) -
         metadata.file_name(),
     );
     println!("Каталог хранения UPLOAD: {}", storage.root().display());
-    // Проверки размеров не заменяют проверку безопасности пути.
+    println!("Лексический путь UPLOAD: {path:?}");
+    // Путь проверен только лексически; безопасное открытие файла ещё не реализовано.
     // Содержимое файла остаётся в потоке, ответ клиенту не отправляется.
     Ok(())
 }
@@ -86,13 +89,18 @@ mod tests {
         let body_size = UPLOAD_PREFIX_SIZE as u64 + u64::from(name_size) + 1;
         header_bytes[12..].copy_from_slice(&body_size.to_be_bytes());
         let header = decode_header(&header_bytes).unwrap();
-        handle(&mut server, header, &Storage::new("storage")).await?;
+        let result = handle(&mut server, header, &Storage::new("storage")).await;
+        if let Err(error) = &result {
+            if error.get_ref().and_then(|inner| inner.downcast_ref::<crate::storage::StoragePathError>()).is_none() {
+                return result;
+            }
+        }
 
-        // После имени должен остаться контрольный байт содержимого файла.
+        // И после отказа хранилища содержимое должно остаться непрочитанным.
         let mut content = Vec::new();
         server.read_to_end(&mut content).await?;
         assert_eq!(content, b"!");
-        Ok(())
+        result
     }
 
     #[tokio::test]
@@ -102,6 +110,29 @@ mod tests {
         bytes.push(b'!');
         timeout(Duration::from_secs(5), receive_name(name.len() as u16, &bytes))
             .await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_rejects_storage_paths_without_consuming_content() {
+        timeout(Duration::from_secs(5), async {
+            for name in ["../file", "a\\..\\file", "/file", "C:file", "file:stream", "NUL.txt", "a\0b"] {
+                let mut bytes = name.as_bytes().to_vec();
+                bytes.push(b'!');
+                let error = receive_name(name.len() as u16, &bytes).await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(error.get_ref().unwrap().downcast_ref::<crate::storage::StoragePathError>(),
+                    Some(&crate::storage::StoragePathError::InvalidComponent));
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_rejects_invalid_utf8_before_storage_validation() {
+        let error = timeout(Duration::from_secs(5), receive_name(1, &[0xff]))
+            .await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.get_ref().unwrap().downcast_ref::<crate::protocol::UploadNameError>(),
+            Some(&crate::protocol::UploadNameError::InvalidUtf8));
     }
 
     #[tokio::test]
