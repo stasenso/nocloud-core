@@ -1,6 +1,6 @@
 use std::{io, path::{Component, Path, PathBuf}};
 
-use tokio::fs::{self, File, OpenOptions};
+use tokio::{fs::{self, File, OpenOptions}, io::AsyncWriteExt};
 
 use thiserror::Error;
 
@@ -89,6 +89,14 @@ impl Storage {
         let file = OpenOptions::new().write(true).create_new(true).open(&temp_path).await?;
         Ok((file, temp_path))
     }
+
+    pub async fn write_upload_chunk(&self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+        file.write_all(bytes).await?;
+        // Tokio может завершить write_all до окончания фоновой записи.
+        // Ждём её и получаем ошибку до чтения следующей порции. Это не sync_all:
+        // устойчивость на диске и публикация относятся к завершению загрузки.
+        file.flush().await
+    }
 }
 
 fn is_windows_device_name(part: &str) -> bool {
@@ -126,6 +134,18 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).expect("Не удалось удалить каталог теста");
         }
+    }
+
+    #[tokio::test]
+    async fn write_upload_chunk_returns_write_error() {
+        let dir = TestDirectory::new();
+        let storage = Storage::new(&dir.0);
+        let path = dir.0.join("read-only-handle");
+        fs::write(&path, b"keep").await.unwrap();
+        let mut file = File::open(&path).await.unwrap();
+        assert!(storage.write_upload_chunk(&mut file, b"replace").await.is_err());
+        drop(file);
+        assert_eq!(fs::read(path).await.unwrap(), b"keep");
     }
 
     #[tokio::test]

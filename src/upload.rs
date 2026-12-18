@@ -10,6 +10,7 @@ use crate::protocol::{
 // Временная настройка сервера: 1 ГиБ содержимого файла, не размер сетевого буфера.
 // Позднее лимит будет передаваться из конфигурации сервера.
 const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+const FILE_BUFFER_SIZE: usize = 64 * 1024;
 
 pub async fn handle(stream: &mut TcpStream, header: Header, storage: &Storage) -> io::Result<()> {
     println!("Обработчик UPLOAD получил заголовок: {header:?}");
@@ -60,11 +61,26 @@ pub async fn handle(stream: &mut TcpStream, header: Header, storage: &Storage) -
     );
     println!("Каталог хранения UPLOAD: {}", storage.root().display());
     println!("Лексический путь UPLOAD: {path:?}");
-    let (_temp_file, temp_path) = storage.create_upload_temp(&path, header.request_id()).await?;
+    let (mut temp_file, temp_path) = storage.create_upload_temp(&path, header.request_id()).await?;
     println!("Создан временный файл UPLOAD: {temp_path:?}");
-    // Пока дескриптор закрывается при выходе, а пустой файл остаётся на диске.
-    // Это не завершённая загрузка: очистка и публикация относятся к будущим шагам.
-    // Содержимое файла остаётся в потоке, ответ клиенту не отправляется.
+    // Фиксированный буфер в куче, независимо от заявленного размера файла.
+    let mut buffer = vec![0_u8; FILE_BUFFER_SIZE];
+    let mut remaining_file_bytes = metadata.file_size();
+    while remaining_file_bytes > 0 {
+        // Сначала ограничиваем u64 длиной буфера, затем преобразуем в usize.
+        // Чтение не должно захватывать заголовок следующего сообщения.
+        let chunk_size = remaining_file_bytes.min(buffer.len() as u64) as usize;
+        let bytes_read = stream.read(&mut buffer[..chunk_size]).await?;
+        if bytes_read == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                format!("Оборвано содержимое UPLOAD: осталось {remaining_file_bytes} байт")));
+        }
+        storage.write_upload_chunk(&mut temp_file, &buffer[..bytes_read]).await?;
+        remaining_file_bytes -= bytes_read as u64;
+    }
+    println!("Принято содержимое UPLOAD во временный файл: {} байт", metadata.file_size());
+    // Дескриптор закрывается при выходе; полный или частичный файл остаётся.
+    // Очистка, публикация и RESPONSE относятся к будущим шагам.
     Ok(())
 }
 
@@ -101,7 +117,7 @@ mod tests {
             let path = storage.resolve_upload_path(name).unwrap();
             let mut temp_name = path.file_name().unwrap().to_os_string();
             temp_name.push(".nocloud-part-0");
-            assert_eq!(tokio::fs::metadata(path.with_file_name(temp_name)).await.unwrap().len(), 0);
+            assert_eq!(tokio::fs::read(path.with_file_name(temp_name)).await.unwrap(), b"!");
             assert!(!path.exists());
         } else {
             assert!(!storage.root().exists());
@@ -115,12 +131,16 @@ mod tests {
         // И после отказа хранилища содержимое должно остаться непрочитанным.
         let mut content = Vec::new();
         server.read_to_end(&mut content).await?;
-        assert_eq!(content, b"!");
+        if result.is_ok() {
+            assert!(content.is_empty());
+        } else {
+            assert_eq!(content, b"!");
+        }
         result
     }
 
     #[tokio::test]
-    async fn handle_reads_name_without_consuming_content() {
+    async fn handle_reads_name_and_content() {
         let name = "папка/файл.txt";
         let mut bytes = name.as_bytes().to_vec();
         bytes.push(b'!');
@@ -218,11 +238,18 @@ mod tests {
                         }),
                     );
                 } else {
-                    // На этом этапе читаются только метаданные, не гигабайт содержимого.
+                    // Граница разрешена, но без содержимого теперь ожидается EOF,
+                    // а не успешное завершение. Гигабайт данных не выделяем.
                     client.write_all(b"a").await.unwrap();
+                    client.shutdown().await.unwrap();
                     let dir = TestDirectory::new();
                     let storage = Storage::new(dir.0.join("storage"));
-                    handle(&mut server, header, &storage).await.unwrap();
+                    let result = handle(&mut server, header, &storage).await;
+                    if file_size == 0 {
+                        result.unwrap();
+                    } else {
+                        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                    }
                     assert_eq!(tokio::fs::metadata(storage.root().join("a.nocloud-part-0"))
                         .await.unwrap().len(), 0);
                     assert!(!storage.root().join("a").exists());
@@ -259,6 +286,77 @@ mod tests {
             server.read_exact(&mut content).await.unwrap();
             assert_eq!(&content, b"!");
             assert_eq!(tokio::fs::read(temp_path).await.unwrap(), b"keep");
+            assert!(!dir.0.join("a").exists());
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_streams_exact_content_and_leaves_next_header() {
+        timeout(Duration::from_secs(10), async {
+            for size in [0, 1, FILE_BUFFER_SIZE - 1, FILE_BUFFER_SIZE,
+                FILE_BUFFER_SIZE + 1, FILE_BUFFER_SIZE * 3 + 17]
+            {
+                let dir = TestDirectory::new();
+                let storage = Storage::new(&dir.0);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (mut server, _) = listener.accept().await.unwrap();
+                let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+                let mut prefix = [0_u8; UPLOAD_PREFIX_SIZE];
+                prefix[..8].copy_from_slice(&(size as u64).to_be_bytes());
+                prefix[8..].copy_from_slice(&1_u16.to_be_bytes());
+                let mut header_bytes = [0_u8; crate::protocol::HEADER_SIZE];
+                header_bytes[..4].copy_from_slice(b"NCLD");
+                header_bytes[4] = 1;
+                header_bytes[5] = 1;
+                let body_size = UPLOAD_PREFIX_SIZE as u64 + 1 + size as u64;
+                header_bytes[12..].copy_from_slice(&body_size.to_be_bytes());
+                let header = decode_header(&header_bytes).unwrap();
+                let send = async {
+                    client.write_all(&prefix).await.unwrap();
+                    client.write_all(b"a").await.unwrap();
+                    // Записи разной длины не обязаны совпадать с TCP-чтениями.
+                    for chunk in content.chunks(997) {
+                        client.write_all(chunk).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                    client.write_all(&header_bytes).await.unwrap();
+                    // Не закрываем поток: завершение определяется размером, не EOF.
+                };
+                let (_, result) = tokio::join!(send, handle(&mut server, header, &storage));
+                result.unwrap();
+                assert_eq!(tokio::fs::read(dir.0.join("a.nocloud-part-0")).await.unwrap(), content);
+                assert!(!dir.0.join("a").exists());
+                let mut next = [0_u8; crate::protocol::HEADER_SIZE];
+                server.read_exact(&mut next).await.unwrap();
+                assert_eq!(next, header_bytes);
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_reports_truncated_content_and_leaves_partial_temp() {
+        timeout(Duration::from_secs(5), async {
+            let dir = TestDirectory::new();
+            let storage = Storage::new(&dir.0);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; UPLOAD_PREFIX_SIZE];
+            prefix[..8].copy_from_slice(&10_u64.to_be_bytes());
+            prefix[8..].copy_from_slice(&1_u16.to_be_bytes());
+            client.write_all(&prefix).await.unwrap();
+            client.write_all(b"apartial").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut header_bytes = [0_u8; crate::protocol::HEADER_SIZE];
+            header_bytes[..4].copy_from_slice(b"NCLD");
+            header_bytes[4] = 1;
+            header_bytes[5] = 1;
+            header_bytes[12..].copy_from_slice(&21_u64.to_be_bytes());
+            let header = decode_header(&header_bytes).unwrap();
+            let error = handle(&mut server, header, &storage).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(tokio::fs::read(dir.0.join("a.nocloud-part-0")).await.unwrap(), b"partial");
             assert!(!dir.0.join("a").exists());
         }).await.unwrap();
     }
