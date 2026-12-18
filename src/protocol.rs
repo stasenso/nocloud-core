@@ -1,5 +1,7 @@
 // Парсим заголовок на базе Nom
 pub const HEADER_SIZE: usize = 20;
+/// Фиксированная часть тела UPLOAD: 8 байт размера файла и 2 байта длины имени.
+pub const UPLOAD_PREFIX_SIZE: usize = 10;
 
 use nom::{
     bytes::complete::tag,
@@ -41,6 +43,56 @@ pub struct Header {
     flags: u16,
     request_id: u32,
     body_size: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum UploadPrefixError {
+    #[error("Некорректный формат префикса UPLOAD")]
+    InvalidFormat,
+}
+
+/// Разобранные поля префикса, а не полностью проверенные метаданные загрузки.
+/// Допустимость размеров и согласованность с заголовком проверяются отдельно.
+#[derive(Debug)]
+pub struct UploadPrefix {
+    file_size: u64,
+    name_size: u16,
+}
+
+impl UploadPrefix {
+    /// Размер содержимого файла без префикса и имени, в байтах.
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    /// Длина имени в байтах, а не число символов UTF-8.
+    pub fn name_size(&self) -> u16 {
+        self.name_size
+    }
+}
+
+/// Декодирует только бинарный формат; нулевые значения и лимиты здесь не проверяются.
+/// Чтение из сети остаётся ответственностью обработчика UPLOAD.
+pub fn decode_upload_prefix(
+    input: &[u8; UPLOAD_PREFIX_SIZE],
+) -> Result<UploadPrefix, UploadPrefixError> {
+    let (remaining, prefix) = parse_upload_prefix(input)
+        .map_err(|_| UploadPrefixError::InvalidFormat)?;
+
+    // Декодер должен использовать весь фиксированный префикс, без остатка.
+    if !remaining.is_empty() {
+        return Err(UploadPrefixError::InvalidFormat);
+    }
+
+    Ok(prefix)
+}
+
+fn parse_upload_prefix(input: &[u8]) -> IResult<&[u8], UploadPrefix> {
+    // В сетевом формате сначала идут 8 байт file_size, затем 2 байта name_size;
+    // оба числа записаны старшим байтом вперёд (big-endian).
+    let (input, file_size) = be_u64(input)?;
+    let (input, name_size) = be_u16(input)?;
+    Ok((input, UploadPrefix { file_size, name_size }))
 }
 
 /// Описание загружаемого файла без его содержимого.
@@ -155,6 +207,58 @@ fn parse_header(
         body_size,
     };
     Ok((input,local_header))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UPLOAD_PREFIX_SIZE, decode_upload_prefix, parse_upload_prefix};
+
+    #[test]
+    fn decode_mobile_upload_prefix() {
+        let input = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let prefix = decode_upload_prefix(&input).unwrap();
+        assert_eq!(prefix.file_size(), 0);
+        assert_eq!(prefix.name_size(), 1);
+    }
+
+    #[test]
+    fn decode_upload_prefix_big_endian() {
+        let input = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let prefix = decode_upload_prefix(&input).unwrap();
+        assert_eq!(prefix.file_size(), 0x0102030405060708);
+        assert_eq!(prefix.name_size(), 0x090A);
+    }
+
+    #[test]
+    fn decode_upload_prefix_max_values() {
+        // Проверяем сохранность битов, а не разрешение загрузки таких размеров.
+        let prefix = decode_upload_prefix(&[0xFF; UPLOAD_PREFIX_SIZE]).unwrap();
+        assert_eq!(prefix.file_size(), u64::MAX);
+        assert_eq!(prefix.name_size(), u16::MAX);
+    }
+
+    #[test]
+    fn decode_upload_prefix_zero_name_size() {
+        // Отклонение пустого имени относится к следующему шагу валидации.
+        let prefix = decode_upload_prefix(&[0; UPLOAD_PREFIX_SIZE]).unwrap();
+        assert_eq!(prefix.file_size(), 0);
+        assert_eq!(prefix.name_size(), 0);
+    }
+
+    #[test]
+    fn parse_upload_prefix_rejects_truncated_input() {
+        let input = [0; UPLOAD_PREFIX_SIZE];
+        for length in 0..UPLOAD_PREFIX_SIZE {
+            assert!(parse_upload_prefix(&input[..length]).is_err());
+        }
+    }
+
+    #[test]
+    fn parse_upload_prefix_consumes_all_bytes() {
+        let input = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let (remaining, _) = parse_upload_prefix(&input).unwrap();
+        assert!(remaining.is_empty());
+    }
 }
 
 // Реализация публичных методов-геттеров для безопасного доступа к приватным полям
