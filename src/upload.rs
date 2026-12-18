@@ -2,7 +2,7 @@ use tokio::{io::{self, AsyncReadExt}, net::TcpStream};
 
 use crate::protocol::{
     Header, UPLOAD_PREFIX_SIZE, UploadMetadata, decode_upload_name,
-    decode_upload_prefix, validate_relative_path_length,
+    decode_upload_prefix, validate_relative_path_length, validate_upload_body_size,
 };
 
 
@@ -24,8 +24,11 @@ pub async fn handle(stream: &mut TcpStream, header: Header) -> io::Result<()> {
     })?;
 
     // Семантика длины проверяется отдельно от бинарного формата, до выделения
-    // памяти и чтения имени. Содержимое пути и размеры тела здесь не проверяем.
+    // памяти и чтения имени. Содержимое пути этот валидатор не проверяет.
     validate_relative_path_length(usize::from(prefix.name_size()))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+    validate_upload_body_size(header.body_size(), prefix.name_size(), prefix.file_size())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
     println!(
@@ -45,7 +48,7 @@ pub async fn handle(stream: &mut TcpStream, header: Header) -> io::Result<()> {
         metadata.file_size(),
         metadata.file_name(),
     );
-    // Метаданные ещё не проверены на безопасность пути и согласованность размеров.
+    // Согласованность размеров не заменяет проверку безопасности пути и лимита файла.
     // Содержимое файла остаётся в потоке, ответ клиенту не отправляется.
     Ok(())
 }
@@ -90,6 +93,43 @@ mod tests {
         bytes.push(b'!');
         timeout(Duration::from_secs(5), receive_name(name.len() as u16, &bytes))
             .await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_rejects_invalid_sizes_before_reading_name() {
+        timeout(Duration::from_secs(5), async {
+            for (file_size, body_size, expected_error) in [
+                (0_u64, 10_u64, crate::protocol::UploadBodySizeError::SizeMismatch {
+                    expected: 11, declared: 10,
+                }),
+                (0, 12, crate::protocol::UploadBodySizeError::SizeMismatch {
+                    expected: 11, declared: 12,
+                }),
+                (u64::MAX, 0, crate::protocol::UploadBodySizeError::SizeOverflow),
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (mut server, _) = listener.accept().await.unwrap();
+                let mut prefix = [0_u8; UPLOAD_PREFIX_SIZE];
+                prefix[..8].copy_from_slice(&file_size.to_be_bytes());
+                prefix[8..].copy_from_slice(&1_u16.to_be_bytes());
+                client.write_all(&prefix).await.unwrap();
+
+                let mut header_bytes = [0_u8; crate::protocol::HEADER_SIZE];
+                header_bytes[..4].copy_from_slice(b"NCLD");
+                header_bytes[4] = 1;
+                header_bytes[5] = 1;
+                header_bytes[12..].copy_from_slice(&body_size.to_be_bytes());
+                let header = decode_header(&header_bytes).unwrap();
+                // Клиент не отправляет имя и не закрывает поток: отказ не должен ждать чтения.
+                let error = handle(&mut server, header).await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    error.get_ref().unwrap().downcast_ref::<crate::protocol::UploadBodySizeError>(),
+                    Some(&expected_error),
+                );
+            }
+        }).await.unwrap();
     }
 
     #[tokio::test]

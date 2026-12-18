@@ -75,6 +75,31 @@ pub fn validate_relative_path_length(length: usize) -> Result<(), RelativePathLe
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
+pub enum UploadBodySizeError {
+    #[error("Переполнение размера тела UPLOAD")]
+    SizeOverflow,
+    #[error("Несовпадение размера тела UPLOAD: ожидаемый {expected}, заявленный {declared}")]
+    SizeMismatch { expected: u64, declared: u64 },
+}
+
+/// Проверяет согласованность заявленных размеров, а не фактическую передачу файла.
+/// Сложение в u64 с проверкой переполнения не позволяет принять обёрнутую сумму.
+pub fn validate_upload_body_size(
+    body_size: u64,
+    name_size: u16,
+    file_size: u64,
+) -> Result<(), UploadBodySizeError> {
+    let expected = (UPLOAD_PREFIX_SIZE as u64)
+        .checked_add(u64::from(name_size))
+        .and_then(|size| size.checked_add(file_size))
+        .ok_or(UploadBodySizeError::SizeOverflow)?;
+    if body_size != expected {
+        return Err(UploadBodySizeError::SizeMismatch { expected, declared: body_size });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum UploadNameError {
     #[error("Имя файла не является корректным UTF-8")]
     InvalidUtf8,
@@ -251,7 +276,49 @@ mod tests {
         MAX_RELATIVE_PATH_BYTES, RelativePathLengthError, UPLOAD_PREFIX_SIZE,
         decode_upload_prefix, parse_upload_prefix, validate_relative_path_length,
         UploadMetadata, UploadNameError, decode_upload_name,
+        UploadBodySizeError, validate_upload_body_size,
     };
+
+    #[test]
+    fn upload_body_size_accepts_empty_file() {
+        assert_eq!(validate_upload_body_size(11, 1, 0), Ok(()));
+    }
+
+    #[test]
+    fn upload_body_size_accepts_nonempty_file() {
+        assert_eq!(validate_upload_body_size(1019, 9, 1000), Ok(()));
+    }
+
+    #[test]
+    fn upload_body_size_rejects_smaller_body() {
+        assert_eq!(
+            validate_upload_body_size(10, 1, 0),
+            Err(UploadBodySizeError::SizeMismatch { expected: 11, declared: 10 }),
+        );
+    }
+
+    #[test]
+    fn upload_body_size_rejects_larger_body() {
+        assert_eq!(
+            validate_upload_body_size(12, 1, 0),
+            Err(UploadBodySizeError::SizeMismatch { expected: 11, declared: 12 }),
+        );
+    }
+
+    #[test]
+    fn upload_body_size_rejects_overflow() {
+        let file_size = u64::MAX - UPLOAD_PREFIX_SIZE as u64;
+        assert_eq!(
+            validate_upload_body_size(0, 1, file_size),
+            Err(UploadBodySizeError::SizeOverflow),
+        );
+    }
+
+    #[test]
+    fn upload_body_size_accepts_max_sum() {
+        let file_size = u64::MAX - UPLOAD_PREFIX_SIZE as u64 - u64::from(u16::MAX);
+        assert_eq!(validate_upload_body_size(u64::MAX, u16::MAX, file_size), Ok(()));
+    }
 
     #[test]
     fn decode_upload_name_ascii() {
