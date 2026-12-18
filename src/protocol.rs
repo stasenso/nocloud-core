@@ -2,6 +2,8 @@
 pub const HEADER_SIZE: usize = 20;
 /// Фиксированная часть тела UPLOAD: 8 байт размера файла и 2 байта длины имени.
 pub const UPLOAD_PREFIX_SIZE: usize = 10;
+/// Лимит всего относительного пути с именем в байтах UTF-8, не в символах.
+pub const MAX_RELATIVE_PATH_BYTES: usize = u16::MAX as usize;
 
 use nom::{
     bytes::complete::tag,
@@ -49,6 +51,40 @@ pub struct Header {
 pub enum UploadPrefixError {
     #[error("Некорректный формат префикса UPLOAD")]
     InvalidFormat,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RelativePathLengthError {
+    #[error("Относительный путь не должен быть пустым")]
+    EmptyPath,
+    #[error("Относительный путь слишком длинный: {0} байт")]
+    PathTooLong(usize),
+}
+
+/// Проверяет только заявленную длину пути; UTF-8 и безопасность пути проверяются отдельно.
+/// usize позволяет проверить превышение лимита без изменения сетевого формата:
+/// при name_size: u16 значение больше текущего лимита по сети невозможно.
+pub fn validate_relative_path_length(length: usize) -> Result<(), RelativePathLengthError> {
+    if length == 0 {
+        return Err(RelativePathLengthError::EmptyPath);
+    }
+    if length > MAX_RELATIVE_PATH_BYTES {
+        return Err(RelativePathLengthError::PathTooLong(length));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum UploadNameError {
+    #[error("Имя файла не является корректным UTF-8")]
+    InvalidUtf8,
+}
+
+/// Декодирует только UTF-8, переиспользуя буфер без копирования.
+/// Длину проверяет обработчик до чтения; безопасность и нормализация пути здесь не проверяются.
+/// Низкоуровневая ошибка преобразования остаётся внутри протокола.
+pub fn decode_upload_name(bytes: Vec<u8>) -> Result<String, UploadNameError> {
+    String::from_utf8(bytes).map_err(|_| UploadNameError::InvalidUtf8)
 }
 
 /// Разобранные поля префикса, а не полностью проверенные метаданные загрузки.
@@ -211,7 +247,70 @@ fn parse_header(
 
 #[cfg(test)]
 mod tests {
-    use super::{UPLOAD_PREFIX_SIZE, decode_upload_prefix, parse_upload_prefix};
+    use super::{
+        MAX_RELATIVE_PATH_BYTES, RelativePathLengthError, UPLOAD_PREFIX_SIZE,
+        decode_upload_prefix, parse_upload_prefix, validate_relative_path_length,
+        UploadMetadata, UploadNameError, decode_upload_name,
+    };
+
+    #[test]
+    fn decode_upload_name_ascii() {
+        assert_eq!(decode_upload_name(b"docs/a.txt".to_vec()).unwrap(), "docs/a.txt");
+    }
+
+    #[test]
+    fn decode_upload_name_multibyte() {
+        let path = "Документы/файл_😀.txt";
+        assert_eq!(decode_upload_name(path.as_bytes().to_vec()).unwrap(), path);
+    }
+
+    #[test]
+    fn decode_upload_name_rejects_invalid_utf8() {
+        assert_eq!(decode_upload_name(vec![0xFF]), Err(UploadNameError::InvalidUtf8));
+    }
+
+    #[test]
+    fn decode_upload_name_rejects_truncated_utf8() {
+        assert_eq!(decode_upload_name(vec![0xE2, 0x82]), Err(UploadNameError::InvalidUtf8));
+    }
+
+    #[test]
+    fn upload_metadata_preserves_size_and_path() {
+        let path = "Документы/файл.txt";
+        let name = decode_upload_name(path.as_bytes().to_vec()).unwrap();
+        // Проверяем сохранность значений, а не допустимость размера файла.
+        let metadata = UploadMetadata::new(u64::MAX, name);
+        assert_eq!(metadata.file_size(), u64::MAX);
+        assert_eq!(metadata.file_name(), path);
+    }
+
+    #[test]
+    fn relative_path_length_rejects_zero() {
+        assert_eq!(
+            validate_relative_path_length(0),
+            Err(RelativePathLengthError::EmptyPath),
+        );
+    }
+
+    #[test]
+    fn relative_path_length_accepts_one() {
+        assert_eq!(validate_relative_path_length(1), Ok(()));
+    }
+
+    #[test]
+    fn relative_path_length_accepts_max() {
+        assert_eq!(MAX_RELATIVE_PATH_BYTES, 65535);
+        assert_eq!(validate_relative_path_length(65535), Ok(()));
+    }
+
+    #[test]
+    fn relative_path_length_rejects_above_max() {
+        // Это проверка семантического валидатора, а не представимого значения u16.
+        assert_eq!(
+            validate_relative_path_length(65536),
+            Err(RelativePathLengthError::PathTooLong(65536)),
+        );
+    }
 
     #[test]
     fn decode_mobile_upload_prefix() {
@@ -239,7 +338,7 @@ mod tests {
 
     #[test]
     fn decode_upload_prefix_zero_name_size() {
-        // Отклонение пустого имени относится к следующему шагу валидации.
+        // Отклонение пустого имени относится к отдельной семантической валидации.
         let prefix = decode_upload_prefix(&[0; UPLOAD_PREFIX_SIZE]).unwrap();
         assert_eq!(prefix.file_size(), 0);
         assert_eq!(prefix.name_size(), 0);
