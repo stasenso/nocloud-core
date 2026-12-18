@@ -1,5 +1,6 @@
 use tokio::{io::{self, AsyncReadExt}, net::TcpStream};
 
+use crate::storage::Storage;
 use crate::protocol::{
     Header, UPLOAD_PREFIX_SIZE, UploadMetadata, decode_upload_name,
     decode_upload_prefix, validate_relative_path_length, validate_upload_body_size,
@@ -10,7 +11,7 @@ use crate::protocol::{
 // Позднее лимит будет передаваться из конфигурации сервера.
 const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 
-pub async fn handle(stream: &mut TcpStream, header: Header) -> io::Result<()> {
+pub async fn handle(stream: &mut TcpStream, header: Header, storage: &Storage) -> io::Result<()> {
     println!("Обработчик UPLOAD получил заголовок: {header:?}");
 
     // Поток стоит сразу после общего заголовка. Первые 10 байт тела —
@@ -55,6 +56,7 @@ pub async fn handle(stream: &mut TcpStream, header: Header) -> io::Result<()> {
         metadata.file_size(),
         metadata.file_name(),
     );
+    println!("Каталог хранения UPLOAD: {}", storage.root().display());
     // Проверки размеров не заменяют проверку безопасности пути.
     // Содержимое файла остаётся в потоке, ответ клиенту не отправляется.
     Ok(())
@@ -84,7 +86,7 @@ mod tests {
         let body_size = UPLOAD_PREFIX_SIZE as u64 + u64::from(name_size) + 1;
         header_bytes[12..].copy_from_slice(&body_size.to_be_bytes());
         let header = decode_header(&header_bytes).unwrap();
-        handle(&mut server, header).await?;
+        handle(&mut server, header, &Storage::new("storage")).await?;
 
         // После имени должен остаться контрольный байт содержимого файла.
         let mut content = Vec::new();
@@ -129,7 +131,7 @@ mod tests {
                 header_bytes[12..].copy_from_slice(&body_size.to_be_bytes());
                 let header = decode_header(&header_bytes).unwrap();
                 // Клиент не отправляет имя и не закрывает поток: отказ не должен ждать чтения.
-                let error = handle(&mut server, header).await.unwrap_err();
+                let error = handle(&mut server, header, &Storage::new("storage")).await.unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::InvalidData);
                 assert_eq!(
                     error.get_ref().unwrap().downcast_ref::<crate::protocol::UploadBodySizeError>(),
@@ -160,7 +162,7 @@ mod tests {
                 let header = decode_header(&header_bytes).unwrap();
                 if file_size > MAX_FILE_SIZE {
                     // Имя не отправлено, поток открыт: отказ не должен ожидать чтения.
-                    let error = handle(&mut server, header).await.unwrap_err();
+                    let error = handle(&mut server, header, &Storage::new("storage")).await.unwrap_err();
                     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
                     assert_eq!(
                         error.get_ref().unwrap().downcast_ref::<crate::protocol::UploadFileSizeError>(),
@@ -171,7 +173,7 @@ mod tests {
                 } else {
                     // На этом этапе читаются только метаданные, не гигабайт содержимого.
                     client.write_all(b"a").await.unwrap();
-                    handle(&mut server, header).await.unwrap();
+                    handle(&mut server, header, &Storage::new("storage")).await.unwrap();
                 }
             }
         }).await.unwrap();

@@ -10,7 +10,7 @@ use tokio::{
 
 use crate::{protocol::{
     Command, HEADER_SIZE, Header, decode_header,
-}, upload};
+}, storage::Storage, upload};
 
 struct IncomingMessage {
     header: Header,
@@ -20,6 +20,7 @@ pub struct Connection {
     id: u64,
     client_addr: SocketAddr,
     stream: TcpStream,
+    storage: Storage,
     message_count: u64,
 }
 
@@ -28,11 +29,13 @@ impl Connection {
         id: u64,
         client_addr: SocketAddr,
         stream: TcpStream,
+        storage: Storage,
     ) -> Self {
         Self {
             id,
             client_addr,
             stream,
+            storage,
             message_count: 0,
         }
     }
@@ -69,36 +72,36 @@ impl Connection {
             Command::Upload => {
                 println!("Команда UPLOAD");
                 let upl_result=
-                    upload::handle(&mut self.stream, header).await.map_err(|error| {
+                    upload::handle(&mut self.stream, header, &self.storage).await.map_err(|error| {
                        io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("Ошибка UPLOAD:{error:}")
-                       ) 
+                       )
                     }
                 )?;
             }
-        
+
             Command::Download => {
                 println!("Команда DOWNLOAD");
             }
-        
+
             Command::Delete => {
                 println!("Команда DELETE");
             }
-        
+
             Command::Stat => {
                 println!("Команда STAT");
             }
-            
+
             Command::FileData => {
                 println!("Команда FILEDATA");
             }
-        
+
             Command::Response => {
                 println!("Команда RESPONSE");
             }
         }
-        
+
 
         //let body = self.read_body(header.body_size()).await?;
 
@@ -115,9 +118,9 @@ impl Connection {
         if bytes_read == 0 {
             return Ok(None);
         }
-        
+
         // Читаем остальную часть буфера от 1 до конца общего заголовка
-        self.stream.read_exact(&mut buffer[1..HEADER_SIZE]).await?;  
+        self.stream.read_exact(&mut buffer[1..HEADER_SIZE]).await?;
 
         //Парсим скачанный заголовок через nocloud_core::protocol parse_header
         let header =
