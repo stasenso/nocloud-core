@@ -1,7 +1,13 @@
 // Парсим заголовок на базе Nom
 pub const HEADER_SIZE: usize = 20;
+/// Версия протокола, которую сервер принимает и указывает в ответах.
+pub const PROTOCOL_VERSION: u8 = 1;
 /// Фиксированная часть тела UPLOAD: 8 байт размера файла и 2 байта длины имени.
 pub const UPLOAD_PREFIX_SIZE: usize = 10;
+/// Фиксированная часть тела RESPONSE: 2 байта статуса и 2 байта длины текста.
+pub const RESPONSE_PREFIX_SIZE: usize = 4;
+/// Максимальная длина текста ошибки в RESPONSE, байт UTF-8.
+pub const MAX_RESPONSE_MESSAGE_BYTES: usize = 4096;
 /// Лимит всего относительного пути с именем в байтах UTF-8, не в символах.
 pub const MAX_RELATIVE_PATH_BYTES: usize = u16::MAX as usize;
 
@@ -38,7 +44,7 @@ pub enum HeaderError {
     UnsupportedFlagSet(u16),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Header {
     version: u8,
     command: u8,
@@ -228,6 +234,19 @@ pub enum Command {
     FileData,
 }
 
+impl Command {
+    pub fn code(self) -> u8 {
+        match self {
+            Command::Upload => 0x01,
+            Command::Download => 0x02,
+            Command::Delete => 0x03,
+            Command::Stat => 0x04,
+            Command::Response => 0x80,
+            Command::FileData => 0x81,
+        }
+    }
+}
+
 impl TryFrom<u8> for Command {
     type Error = HeaderError;
 
@@ -241,6 +260,101 @@ impl TryFrom<u8> for Command {
             0x81 => Ok(Command::FileData),
             other => Err(HeaderError::UnsupportedCommand(other)),
         }
+    }
+}
+
+/// Числовой код статуса RESPONSE из раздела 4 protocol.MD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum ResponseStatus {
+    Success = 0,
+    UnknownCommand = 1,
+    InvalidHeader = 2,
+    InvalidFileName = 3,
+    FileExists = 4,
+    FileSystemError = 5,
+    NotEnoughSpace = 6,
+    TransferInterrupted = 7,
+    AccessDenied = 8,
+    UnsupportedVersion = 9,
+}
+
+impl ResponseStatus {
+    pub fn code(self) -> u16 {
+        self as u16
+    }
+
+    /// Короткий текст по умолчанию; программа ориентируется на code(), не на текст.
+    pub fn message(self) -> &'static str {
+        match self {
+            ResponseStatus::Success => "OK",
+            ResponseStatus::UnknownCommand => "unknown command",
+            ResponseStatus::InvalidHeader => "invalid header",
+            ResponseStatus::InvalidFileName => "invalid file name",
+            ResponseStatus::FileExists => "file already exists",
+            ResponseStatus::FileSystemError => "filesystem error",
+            ResponseStatus::NotEnoughSpace => "not enough space",
+            ResponseStatus::TransferInterrupted => "transfer interrupted",
+            ResponseStatus::AccessDenied => "access denied",
+            ResponseStatus::UnsupportedVersion => "unsupported version",
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ResponseError {
+    #[error("Текст RESPONSE слишком длинный: {0} байт")]
+    MessageTooLong(usize),
+}
+
+/// Подготовленное тело RESPONSE; сериализуется только в бинарный формат протокола.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Response {
+    status: ResponseStatus,
+    message: String,
+}
+
+impl Response {
+    pub fn new(status: ResponseStatus, message: impl Into<String>) -> Result<Self, ResponseError> {
+        let message = message.into();
+        // Проверяем лимит текста ошибки до сериализации в u16 и весь буфер ответа.
+        if message.len() > MAX_RESPONSE_MESSAGE_BYTES {
+            return Err(ResponseError::MessageTooLong(message.len()));
+        }
+        Ok(Self { status, message })
+    }
+
+    pub fn success() -> Self {
+        Self::new(ResponseStatus::Success, ResponseStatus::Success.message())
+            .expect("Текст успешного RESPONSE всегда в пределах лимита")
+    }
+
+    pub fn error(status: ResponseStatus) -> Self {
+        Self::new(status, status.message())
+            .expect("Текст ошибки RESPONSE всегда в пределах лимита")
+    }
+
+    pub fn status(&self) -> ResponseStatus {
+        self.status
+    }
+
+    /// Возвращает полное сообщение: общий заголовок 20 байт и тело RESPONSE.
+    pub fn encode(&self, request_id: u32) -> Vec<u8> {
+        let message = self.message.as_bytes();
+        let message_size = u16::try_from(message.len())
+            .expect("Длина текста RESPONSE проверена при создании");
+        let body_size = RESPONSE_PREFIX_SIZE as u64 + u64::from(message_size);
+        let mut bytes = Vec::with_capacity(HEADER_SIZE + body_size as usize);
+        bytes.extend_from_slice(b"NCLD");
+        bytes.push(PROTOCOL_VERSION);
+        bytes.push(Command::Response.code());
+        bytes.extend_from_slice(&0_u16.to_be_bytes());
+        bytes.extend_from_slice(&request_id.to_be_bytes());
+        bytes.extend_from_slice(&body_size.to_be_bytes());
+        bytes.extend_from_slice(&self.status.code().to_be_bytes());
+        bytes.extend_from_slice(&message_size.to_be_bytes());
+        bytes.extend_from_slice(message);
+        bytes
     }
 }
 
@@ -291,7 +405,8 @@ fn parse_header(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_RELATIVE_PATH_BYTES, RelativePathLengthError, UPLOAD_PREFIX_SIZE,
+        MAX_RELATIVE_PATH_BYTES, MAX_RESPONSE_MESSAGE_BYTES, RESPONSE_PREFIX_SIZE,
+        RelativePathLengthError, Response, ResponseError, ResponseStatus, UPLOAD_PREFIX_SIZE,
         decode_upload_prefix, parse_upload_prefix, validate_relative_path_length,
         UploadMetadata, UploadNameError, decode_upload_name,
         UploadBodySizeError, validate_upload_body_size,
@@ -475,6 +590,52 @@ mod tests {
         let (remaining, _) = parse_upload_prefix(&input).unwrap();
         assert!(remaining.is_empty());
     }
+
+    #[test]
+    fn response_success_encodes_protocol_message() {
+        let response = Response::success();
+        assert_eq!(response.status(), ResponseStatus::Success);
+        assert_eq!(response.encode(17), vec![
+            b'N', b'C', b'L', b'D', 1, 0x80, 0, 0,
+            0, 0, 0, 17,
+            0, 0, 0, 0, 0, 0, 0, 6,
+            0, 0,
+            0, 2,
+            b'O', b'K',
+        ]);
+    }
+
+    #[test]
+    fn response_error_encodes_status_and_utf8_message() {
+        let message = "файл уже существует";
+        let response = Response::new(ResponseStatus::FileExists, message).unwrap();
+        assert_eq!(response.status(), ResponseStatus::FileExists);
+        let bytes = response.encode(0xAABB_CCDD);
+        assert_eq!(&bytes[..4], b"NCLD");
+        assert_eq!(bytes[4], 1);
+        assert_eq!(bytes[5], 0x80);
+        assert_eq!(&bytes[6..8], &[0, 0]);
+        assert_eq!(&bytes[8..12], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        let body_size = u64::from_be_bytes(bytes[12..20].try_into().unwrap()) as usize;
+        assert_eq!(body_size, RESPONSE_PREFIX_SIZE + message.len());
+        assert_eq!(&bytes[20..22], &4_u16.to_be_bytes());
+        assert_eq!(&bytes[22..24], &(message.len() as u16).to_be_bytes());
+        assert_eq!(&bytes[24..], message.as_bytes());
+        assert_eq!(bytes.len(), 20 + body_size);
+    }
+
+    #[test]
+    fn response_rejects_message_above_limit() {
+        let too_long = "a".repeat(MAX_RESPONSE_MESSAGE_BYTES + 1);
+        assert_eq!(
+            Response::new(ResponseStatus::InvalidHeader, too_long),
+            Err(ResponseError::MessageTooLong(MAX_RESPONSE_MESSAGE_BYTES + 1)),
+        );
+        let at_limit = "a".repeat(MAX_RESPONSE_MESSAGE_BYTES);
+        assert!(Response::new(ResponseStatus::InvalidHeader, at_limit).is_ok());
+        assert_eq!(ResponseStatus::NotEnoughSpace.code(), 6);
+        assert_eq!(ResponseStatus::UnsupportedVersion.code(), 9);
+    }
 }
 
 // Реализация публичных методов-геттеров для безопасного доступа к приватным полям
@@ -511,7 +672,7 @@ impl Header {
     // Валидация Header
     pub fn validate(&self) -> Result<(), HeaderError> {
         //Валидация version
-        if self.version != 1 {
+        if self.version != PROTOCOL_VERSION {
             return Err(
                 HeaderError::UnsupportedVersion(self.version)
         );
