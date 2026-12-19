@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use tokio::{fs::File, io::{self, AsyncReadExt}, net::TcpStream};
 
 use crate::storage::Storage;
@@ -65,23 +67,51 @@ pub async fn handle(stream: &mut TcpStream, header: Header, storage: &Storage) -
     println!("Создан временный файл UPLOAD: {temp_path:?}");
     if let Err(error) = receive_content(stream, &mut temp_file, metadata.file_size(), storage).await {
         // Незавершённая передача: закрываем файл и удаляем частичную загрузку.
-        // Каталоги не удаляем; при ошибке удаления возвращаем обе причины.
-        match storage.remove_upload_temp(temp_file, &temp_path).await {
-            Ok(()) => println!("Временный файл UPLOAD удалён после незавершённой передачи: {temp_path:?}"),
-            Err(cleanup_error) => {
-                eprintln!("Не удалось удалить временный файл UPLOAD {temp_path:?}: {cleanup_error}");
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("{error}; ошибка удаления временного файла {temp_path:?}: {cleanup_error}"),
-                ));
-            }
-        }
-        return Err(error);
+        return Err(cleanup_failed_upload(storage, Some(temp_file), &temp_path, error).await);
     }
     println!("Принято содержимое UPLOAD во временный файл: {} байт", metadata.file_size());
-    // Дескриптор закрывается при выходе; полный временный файл остаётся для
-    // будущей публикации. Публикация и RESPONSE относятся к шагам 16–17.
+    // Сначала сбрасываем данные на диск и закрываем дескриптор, затем публикуем.
+    if let Err(error) = storage.sync_and_close_upload_temp(temp_file).await {
+        return Err(cleanup_failed_upload(storage, None, &temp_path, error).await);
+    }
+    if let Err(error) = storage.publish_upload_temp(&temp_path, &path).await {
+        // Конфликт итогового имени или ошибка ФС: существующий файл не заменён,
+        // временный файл больше не нужен.
+        return Err(cleanup_failed_upload(storage, None, &temp_path, error).await);
+    }
+    // Успешный hard_link — точка завершения операции: итоговый файл уже
+    // опубликован без замены. Удаление временного имени лишь очистка и не
+    // отменяет успешную публикацию. RESPONSE относится к шагу 17.
+    match storage.remove_upload_temp_path(&temp_path).await {
+        Ok(()) => println!("Файл UPLOAD опубликован: {path:?}"),
+        Err(error) => eprintln!(
+            "Файл UPLOAD опубликован, но временное имя {temp_path:?} не удалено: {error}"
+        ),
+    }
     Ok(())
+}
+
+async fn cleanup_failed_upload(
+    storage: &Storage,
+    temp_file: Option<File>,
+    temp_path: &Path,
+    error: io::Error,
+) -> io::Error {
+    let cleanup_result = match temp_file {
+        Some(file) => storage.remove_upload_temp(file, temp_path).await,
+        None => storage.remove_upload_temp_path(temp_path).await,
+    };
+    match cleanup_result {
+        Ok(()) => println!("Временный файл UPLOAD удалён после незавершённой передачи: {temp_path:?}"),
+        Err(cleanup_error) => {
+            eprintln!("Не удалось удалить временный файл UPLOAD {temp_path:?}: {cleanup_error}");
+            return io::Error::new(
+                error.kind(),
+                format!("{error}; ошибка удаления временного файла {temp_path:?}: {cleanup_error}"),
+            );
+        }
+    }
+    error
 }
 
 async fn receive_content(
@@ -141,8 +171,8 @@ mod tests {
             let path = storage.resolve_upload_path(name).unwrap();
             let mut temp_name = path.file_name().unwrap().to_os_string();
             temp_name.push(".nocloud-part-0");
-            assert_eq!(tokio::fs::read(path.with_file_name(temp_name)).await.unwrap(), b"!");
-            assert!(!path.exists());
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"!");
+            assert!(!path.with_file_name(temp_name).exists());
         } else {
             assert!(!storage.root().exists());
         }
@@ -270,15 +300,16 @@ mod tests {
                     let storage = Storage::new(dir.0.join("storage"));
                     let result = handle(&mut server, header, &storage).await;
                     let temp_path = storage.root().join("a.nocloud-part-0");
+                    let final_path = storage.root().join("a");
                     if file_size == 0 {
                         result.unwrap();
-                        assert_eq!(tokio::fs::metadata(&temp_path).await.unwrap().len(), 0);
+                        assert_eq!(tokio::fs::metadata(&final_path).await.unwrap().len(), 0);
                     } else {
                         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-                        assert!(!temp_path.exists());
+                        assert!(!final_path.exists());
                     }
+                    assert!(!temp_path.exists());
                     assert!(storage.root().exists());
-                    assert!(!storage.root().join("a").exists());
                 }
             }
         }).await.unwrap();
@@ -351,12 +382,45 @@ mod tests {
                 };
                 let (_, result) = tokio::join!(send, handle(&mut server, header, &storage));
                 result.unwrap();
-                assert_eq!(tokio::fs::read(dir.0.join("a.nocloud-part-0")).await.unwrap(), content);
-                assert!(!dir.0.join("a").exists());
+                assert_eq!(tokio::fs::read(dir.0.join("a")).await.unwrap(), content);
+                assert!(!dir.0.join("a.nocloud-part-0").exists());
                 let mut next = [0_u8; crate::protocol::HEADER_SIZE];
                 server.read_exact(&mut next).await.unwrap();
                 assert_eq!(next, header_bytes);
             }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_removes_temp_when_final_file_exists() {
+        timeout(Duration::from_secs(5), async {
+            let dir = TestDirectory::new();
+            let storage = Storage::new(dir.0.join("storage"));
+            let final_path = storage.resolve_upload_path("a").unwrap();
+            tokio::fs::create_dir_all(storage.root()).await.unwrap();
+            tokio::fs::write(&final_path, b"keep").await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let mut prefix = [0_u8; UPLOAD_PREFIX_SIZE];
+            prefix[..8].copy_from_slice(&3_u64.to_be_bytes());
+            prefix[8..].copy_from_slice(&1_u16.to_be_bytes());
+            let mut header_bytes = [0_u8; crate::protocol::HEADER_SIZE];
+            header_bytes[..4].copy_from_slice(b"NCLD");
+            header_bytes[4] = 1;
+            header_bytes[5] = 1;
+            header_bytes[12..].copy_from_slice(&14_u64.to_be_bytes());
+            let header = decode_header(&header_bytes).unwrap();
+            let send = async {
+                client.write_all(&prefix).await.unwrap();
+                client.write_all(b"anew").await.unwrap();
+                client.shutdown().await.unwrap();
+            };
+            let (_, result) = tokio::join!(send, handle(&mut server, header, &storage));
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"keep");
+            assert!(!storage.root().join("a.nocloud-part-0").exists());
         }).await.unwrap();
     }
 

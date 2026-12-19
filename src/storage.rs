@@ -105,6 +105,36 @@ impl Storage {
         // into_std().await дожидается фоновых операций Tokio, drop закрывает
         // дескриптор до удаления (на Windows открытый файл удалить нельзя).
         drop(file.into_std().await);
+        self.remove_upload_temp_path(path).await
+    }
+
+    /// Сбрасывает содержимое на диск и закрывает временный файл.
+    /// При ошибке sync_all дескриптор закрывается при выходе из функции.
+    pub async fn sync_and_close_upload_temp(&self, file: File) -> io::Result<()> {
+        // write_upload_chunk уже выполнил flush; sync_all дополнительно
+        // требует записи данных и метаданных на устройство.
+        file.sync_all().await?;
+        // into_std().await дожидается фоновых операций Tokio, drop закрывает
+        // дескриптор до публикации (важно на Windows).
+        drop(file.into_std().await);
+        Ok(())
+    }
+
+    /// Публикует полный временный файл под итоговым именем без замены.
+    /// Использует hard_link вместо rename: стандартный rename заменяет
+    /// существующий файл на всех ОС. hard_link атомарно создаёт итоговое имя
+    /// и возвращает AlreadyExists, если имя уже занято. Временный и итоговый
+    /// файлы должны быть на одной ФС (они находятся в одном каталоге); ФС без
+    /// жёстких ссылок вернёт ошибку. Защита от symlink/reparse point и TOCTOU
+    /// в родительских каталогах не добавляется: каталоги должны быть доверенными.
+    pub async fn publish_upload_temp(&self, temp_path: &Path, final_path: &Path) -> io::Result<()> {
+        fs::hard_link(temp_path, final_path).await
+    }
+
+    /// Удаляет временное имя после публикации или после закрытия дескриптора
+    /// при ошибке завершения. Каталоги не удаляются; защита от подмены пути
+    /// по symlink/reparse point и TOCTOU не добавляется.
+    pub async fn remove_upload_temp_path(&self, path: &Path) -> io::Result<()> {
         fs::remove_file(path).await
     }
 }
@@ -169,6 +199,39 @@ pub(crate) mod tests {
         assert!(!temp_path.exists());
         assert!(!path.exists());
         assert!(storage.root().exists());
+    }
+
+    #[tokio::test]
+    async fn publish_upload_temp_links_without_overwriting_then_cleanup() {
+        let dir = TestDirectory::new();
+        let storage = Storage::new(dir.0.join("storage"));
+        let path = storage.resolve_upload_path("nested/a").unwrap();
+        let (mut file, temp_path) = storage.create_upload_temp(&path, 1).await.unwrap();
+        storage.write_upload_chunk(&mut file, b"content").await.unwrap();
+        storage.sync_and_close_upload_temp(file).await.unwrap();
+        storage.publish_upload_temp(&temp_path, &path).await.unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), b"content");
+        assert_eq!(fs::read(&temp_path).await.unwrap(), b"content");
+        storage.remove_upload_temp_path(&temp_path).await.unwrap();
+        assert!(!temp_path.exists());
+        assert_eq!(fs::read(&path).await.unwrap(), b"content");
+    }
+
+    #[tokio::test]
+    async fn publish_upload_temp_rejects_existing_final_without_replacing() {
+        let dir = TestDirectory::new();
+        let storage = Storage::new(dir.0.join("storage"));
+        let path = storage.resolve_upload_path("nested/a").unwrap();
+        let (mut file, temp_path) = storage.create_upload_temp(&path, 1).await.unwrap();
+        storage.write_upload_chunk(&mut file, b"new").await.unwrap();
+        storage.sync_and_close_upload_temp(file).await.unwrap();
+        fs::write(&path, b"keep").await.unwrap();
+        let error = storage.publish_upload_temp(&temp_path, &path).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).await.unwrap(), b"keep");
+        assert_eq!(fs::read(&temp_path).await.unwrap(), b"new");
+        storage.remove_upload_temp_path(&temp_path).await.unwrap();
+        assert!(!temp_path.exists());
     }
 
     #[tokio::test]
