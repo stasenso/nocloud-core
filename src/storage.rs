@@ -97,6 +97,16 @@ impl Storage {
         // устойчивость на диске и публикация относятся к завершению загрузки.
         file.flush().await
     }
+
+    /// Закрывает и удаляет временный файл незавершённой загрузки.
+    /// Принимает путь из create_upload_temp(); каталоги не удаляются.
+    /// Удаление по пути не защищает от symlink/reparse point и TOCTOU.
+    pub async fn remove_upload_temp(&self, file: File, path: &Path) -> io::Result<()> {
+        // into_std().await дожидается фоновых операций Tokio, drop закрывает
+        // дескриптор до удаления (на Windows открытый файл удалить нельзя).
+        drop(file.into_std().await);
+        fs::remove_file(path).await
+    }
 }
 
 fn is_windows_device_name(part: &str) -> bool {
@@ -146,6 +156,19 @@ pub(crate) mod tests {
         assert!(storage.write_upload_chunk(&mut file, b"replace").await.is_err());
         drop(file);
         assert_eq!(fs::read(path).await.unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn remove_upload_temp_closes_and_deletes_partial_file() {
+        let dir = TestDirectory::new();
+        let storage = Storage::new(dir.0.join("storage"));
+        let path = storage.resolve_upload_path("nested/a").unwrap();
+        let (mut file, temp_path) = storage.create_upload_temp(&path, 1).await.unwrap();
+        storage.write_upload_chunk(&mut file, b"partial").await.unwrap();
+        storage.remove_upload_temp(file, &temp_path).await.unwrap();
+        assert!(!temp_path.exists());
+        assert!(!path.exists());
+        assert!(storage.root().exists());
     }
 
     #[tokio::test]
